@@ -67,6 +67,7 @@ jest.mock('vscode', () => ({
     showQuickPick: jest.fn(),
     showInputBox: jest.fn(),
     withProgress: jest.fn((_opts, task) => task({ report: jest.fn() })),
+    registerUriHandler: jest.fn(() => ({ dispose: jest.fn() })),
     createOutputChannel: jest.fn(() => ({
       appendLine: jest.fn(),
       show: jest.fn(),
