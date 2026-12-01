@@ -337,7 +337,7 @@
         },
         {
           "command": "devspaces.removeCluster",
-          "when": "viewItem == cluster",
+          "when": "viewItem == cluster || viewItem == cluster-signed-out || viewItem == cluster-error",
           "group": "cluster@1"
         },
         {

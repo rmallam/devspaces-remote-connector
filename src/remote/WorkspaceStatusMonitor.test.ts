@@ -200,6 +200,17 @@ describe('WorkspaceStatusMonitor', () => {
 
       expect(phase).toBe('Unknown');
     });
+
+    it('returns AuthExpired when workspace query returns 401 Unauthorized', async () => {
+      const authErr: any = new Error('Unauthorized');
+      authErr.statusCode = 401;
+      mockCustomApi.getNamespacedCustomObject.mockRejectedValue(authErr);
+
+      const monitor = new WorkspaceStatusMonitor(mockDeps, mockKubeConfig, 'ws-pod-abc', undefined);
+      const phase = await monitor.queryWorkspacePhase(connInfo);
+
+      expect(phase).toBe('AuthExpired');
+    });
   });
 
   describe('start and polling', () => {
@@ -280,6 +291,68 @@ describe('WorkspaceStatusMonitor', () => {
       await jest.advanceTimersByTimeAsync(5100);
 
       expect(vscode.window.showErrorMessage).not.toHaveBeenCalled();
+
+      monitor.dispose();
+    });
+
+    it('does not trigger pod death or stopped dialog on transient network error', async () => {
+      mockCustomApi.getNamespacedCustomObject.mockRejectedValue(new Error('ECONNRESET'));
+
+      const monitor = new WorkspaceStatusMonitor(mockDeps, mockKubeConfig, 'ws-pod-abc', undefined);
+      monitor.start(connInfo);
+
+      await jest.advanceTimersByTimeAsync(5100);
+
+      expect(mockDeps.findWorkspacePod).not.toHaveBeenCalled();
+      expect(vscode.window.showErrorMessage).not.toHaveBeenCalled();
+
+      monitor.dispose();
+    });
+
+    it('prompts to sign in instead of showing "not running" when token expires (401)', async () => {
+      const authErr: any = new Error('HTTP-Code: 401 Unauthorized');
+      authErr.statusCode = 401;
+      mockCustomApi.getNamespacedCustomObject.mockRejectedValue(authErr);
+      (vscode.window.showWarningMessage as jest.Mock).mockResolvedValue(undefined);
+
+      const monitor = new WorkspaceStatusMonitor(mockDeps, mockKubeConfig, 'ws-pod-abc', undefined);
+      monitor.start(connInfo);
+
+      await jest.advanceTimersByTimeAsync(5100);
+
+      expect(vscode.window.showWarningMessage).toHaveBeenCalledWith(
+        'Your Dev Spaces sign-in token has expired. Sign in again to keep your workspace connected.',
+        'Sign In'
+      );
+      expect(vscode.window.showErrorMessage).not.toHaveBeenCalled();
+
+      monitor.dispose();
+    });
+
+    it('does not show "Failed to restart" or close remote when reloadWindow rejects during reload', async () => {
+      mockCustomApi.getNamespacedCustomObject.mockResolvedValue({ status: { phase: 'Stopped' } });
+      mockDeps.checkAndStartWorkspace.mockResolvedValue('started');
+
+      // Mock waitForPodReady to resolve immediately
+      const monitor = new WorkspaceStatusMonitor(mockDeps, mockKubeConfig, 'ws-pod-abc', undefined);
+      jest.spyOn(monitor, 'waitForPodReady').mockResolvedValue();
+
+      (vscode.window.showErrorMessage as jest.Mock).mockResolvedValueOnce('Restart Workspace');
+      (vscode.window.withProgress as jest.Mock).mockImplementation((_opts, task) => task({ report: jest.fn() }));
+      (vscode.commands.executeCommand as jest.Mock).mockImplementation((cmd: string) => {
+        if (cmd === 'workbench.action.reloadWindow') {
+          return Promise.reject(new Error('Canceled'));
+        }
+        return Promise.resolve(undefined);
+      });
+
+      monitor.start(connInfo);
+      await jest.advanceTimersByTimeAsync(5100);
+
+      expect(vscode.commands.executeCommand).toHaveBeenCalledWith('workbench.action.reloadWindow');
+      expect(vscode.commands.executeCommand).not.toHaveBeenCalledWith('workbench.action.remote.close');
+      // Only the initial modal dialog should have been called, NOT "Failed to restart"
+      expect(vscode.window.showErrorMessage).toHaveBeenCalledTimes(1);
 
       monitor.dispose();
     });

@@ -149,16 +149,19 @@ export function registerClusterCommands(deps: ClusterCommandsDeps): void {
     )
   );
 
-  // --- Sign In to Cluster (re-auth after sign-out) ---
+  // --- Sign In to Cluster (re-auth after sign-out or token expiry) ---
   context.subscriptions.push(
     vscode.commands.registerCommand('devspaces.signInCluster', async (item?: ClusterTreeItem) => {
       if (!item?.cluster) { return; }
+      const tp = treeProvider();
       try {
         await context.globalState.update(STATE_CLUSTER_URL, item.cluster.devSpacesUrl);
         await context.globalState.update(STATE_CLUSTER_DISPLAY_URL, item.cluster.devSpacesUrl);
+        tp?.setClusterLoading(item.cluster.id);
         await authProvider.createSession([]);
         await initCluster(item.cluster.id, item.cluster.devSpacesUrl);
       } catch (err) {
+        tp?.setClusterSignedOut(item.cluster.id);
         const msg = err instanceof Error ? err.message : String(err);
         if (!msg.includes('cancelled')) {
           vscode.window.showErrorMessage(`Sign-in failed: ${msg}`);

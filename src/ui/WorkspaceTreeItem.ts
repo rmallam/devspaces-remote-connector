@@ -73,14 +73,25 @@ export class ClusterTreeItem extends vscode.TreeItem {
     public readonly cluster: ClusterEntry,
     childCount: number,
     isLoading = false,
-    isSignedOut = false
+    isSignedOut = false,
+    errorMessage?: string
   ) {
-    super(cluster.displayName, isSignedOut ? vscode.TreeItemCollapsibleState.None : vscode.TreeItemCollapsibleState.Expanded);
+    super(
+      cluster.displayName,
+      isSignedOut || errorMessage
+        ? vscode.TreeItemCollapsibleState.None
+        : vscode.TreeItemCollapsibleState.Expanded
+    );
     if (isSignedOut) {
-      this.description = 'signed out';
+      this.description = 'signed out — click to sign in';
       this.iconPath = new vscode.ThemeIcon('cloud', new vscode.ThemeColor('disabledForeground'));
       this.contextValue = 'cluster-signed-out';
       this.command = { command: 'devspaces.signInCluster', title: 'Sign In', arguments: [this] };
+    } else if (errorMessage) {
+      this.description = 'unavailable — click to retry';
+      this.iconPath = new vscode.ThemeIcon('warning', new vscode.ThemeColor('problemsWarningIcon.foreground'));
+      this.contextValue = 'cluster-error';
+      this.command = { command: 'devspaces.refreshWorkspaces', title: 'Retry Connection' };
     } else if (isLoading) {
       this.description = 'loading...';
       this.iconPath = new vscode.ThemeIcon('loading~spin');
@@ -92,7 +103,8 @@ export class ClusterTreeItem extends vscode.TreeItem {
     }
     this.tooltip = new vscode.MarkdownString(
       `**${cluster.displayName}**\n\n` +
-      `- **URL:** ${cluster.devSpacesUrl}\n`
+      `- **URL:** ${cluster.devSpacesUrl}\n` +
+      (errorMessage ? `- **Error:** ${errorMessage}\n` : '')
     );
   }
 }

@@ -51,7 +51,7 @@ export class ClusterManager {
    * Call this during activation.
    */
   async ensureDefaults(): Promise<void> {
-    // Remove any clusters that aren't valid DevSpaces URLs
+    // Remove any clusters that aren't valid DevSpaces URLs and deduplicate existing entries
     let clusters = this.getClusters();
     const validClusters = clusters.filter((c) => {
       try {
@@ -61,9 +61,10 @@ export class ClusterManager {
         return false;
       }
     });
-    if (validClusters.length !== clusters.length) {
-      await this.globalState.update(STORAGE_KEY, validClusters);
-      this.logger.info(`Cleaned up ${clusters.length - validClusters.length} invalid cluster(s)`);
+    const dedupedClusters = this.deduplicateClusters(validClusters);
+    if (dedupedClusters.length !== clusters.length) {
+      await this.globalState.update(STORAGE_KEY, dedupedClusters);
+      this.logger.info(`Cleaned up ${clusters.length - dedupedClusters.length} invalid or duplicate cluster(s)`);
     }
 
     // Add clusters from settings if none exist in state
@@ -126,10 +127,24 @@ export class ClusterManager {
     const displayName = this.computeDisplayName(devSpacesUrl);
 
     const clusters = this.getClusters();
-    const existing = clusters.find((c) => c.id === id || (Boolean(apiUrl) && c.apiUrl === apiUrl));
+    const existing = clusters.find(
+      (c) =>
+        c.id === id ||
+        (Boolean(apiUrl) && c.apiUrl === apiUrl) ||
+        this.normalizeUrl(c.devSpacesUrl) === this.normalizeUrl(devSpacesUrl) ||
+        storedUrlNamesCluster(normalizedUrl, c)
+    );
     if (existing) {
+      let updated = false;
       if (apiUrl && existing.apiUrl !== apiUrl) {
         existing.apiUrl = apiUrl;
+        updated = true;
+      }
+      if (appsDomain && !existing.appsDomain) {
+        existing.appsDomain = appsDomain;
+        updated = true;
+      }
+      if (updated) {
         await this.globalState.update(STORAGE_KEY, clusters);
       }
       this.logger.info(`Cluster already registered: ${existing.displayName}`);
@@ -258,5 +273,31 @@ export class ClusterManager {
    */
   urlToId(url: string): string {
     return clusterIdFromUrl(url);
+  }
+
+  /**
+   * Deduplicate cluster entries that point to the same cluster (same id, apiUrl, or devSpacesUrl),
+   * preserving whichever entry has richer resolved metadata (e.g. apiUrl, namespace).
+   */
+  private deduplicateClusters(clusters: ClusterEntry[]): ClusterEntry[] {
+    const result: ClusterEntry[] = [];
+    for (const candidate of clusters) {
+      const candidateDevUrl = this.normalizeUrl(candidate.devSpacesUrl);
+      const match = result.find(
+        (existing) =>
+          existing.id === candidate.id ||
+          (Boolean(candidate.apiUrl) && existing.apiUrl === candidate.apiUrl) ||
+          this.normalizeUrl(existing.devSpacesUrl) === candidateDevUrl
+      );
+      if (match) {
+        if (!match.apiUrl && candidate.apiUrl) { match.apiUrl = candidate.apiUrl; }
+        if (!match.appsDomain && candidate.appsDomain) { match.appsDomain = candidate.appsDomain; }
+        if (!match.namespace && candidate.namespace) { match.namespace = candidate.namespace; }
+        if (!match.username && candidate.username) { match.username = candidate.username; }
+      } else {
+        result.push({ ...candidate });
+      }
+    }
+    return result;
   }
 }

@@ -19,6 +19,8 @@ export interface WorkspaceCommandContext {
   clusterManager: ClusterManager;
   authProvider: { getAccessToken(): Promise<string>; getEndpoints(): any };
   kubeClientFactory: KubeClientFactory;
+  isResolverAvailable?: () => boolean;
+  onProposedApiMissing?: () => Promise<void>;
 }
 
 /**
@@ -27,7 +29,8 @@ export interface WorkspaceCommandContext {
 export function registerWorkspaceCommands(ctx: WorkspaceCommandContext): void {
   const logger = Logger.getInstance();
   const { context, getManagerForCommand, ensureWorkspaceManager, clusterWorkspaceManagers,
-    loadAllClusters, clusterManager, authProvider, kubeClientFactory } = ctx;
+    loadAllClusters, clusterManager, authProvider, kubeClientFactory,
+    isResolverAvailable, onProposedApiMissing } = ctx;
 
   // --- Refresh ---
   context.subscriptions.push(
@@ -201,6 +204,16 @@ export function registerWorkspaceCommands(ctx: WorkspaceCommandContext): void {
   // --- Connect ---
   context.subscriptions.push(
     vscode.commands.registerCommand('devspaces.connectWorkspace', async (item?: WorkspaceTreeItem) => {
+      if (isResolverAvailable && !isResolverAvailable()) {
+        if (onProposedApiMissing) {
+          await onProposedApiMissing();
+        } else {
+          vscode.window.showErrorMessage(
+            'Proposed "resolvers" API is not enabled for Dev Spaces Connector. Enable it in argv.json and restart VS Code.'
+          );
+        }
+        return;
+      }
       try {
         const workspace = item?.workspace ?? (await pickWorkspaceFromAll(clusterWorkspaceManagers));
         if (!workspace) { return; }

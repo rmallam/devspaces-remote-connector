@@ -54,10 +54,14 @@ export class ClusterSessionManager {
     }
 
     this.cleanupStaleManager(clusterId);
+    const tp = this.treeProvider();
 
     try {
       const accessToken = await this.getClusterToken(clusterId, clusterUrl);
-      if (!accessToken) { return undefined; }
+      if (!accessToken) {
+        tp.setClusterSignedOut(clusterId);
+        return undefined;
+      }
 
       const { apiUrl, devSpacesUrl, appsDomain } = await this.resolveClusterEndpoints(clusterId, clusterUrl);
 
@@ -69,7 +73,7 @@ export class ClusterSessionManager {
         appsDomain,
       }, clusterUrl);
 
-      this.treeProvider().setClusters(this.clusterManager.getClusters());
+      tp.setClusters(this.clusterManager.getClusters());
 
       const wm = this.createWorkspaceManager(kubeConfig, clusterId, resolvedDevSpacesUrl, accessToken);
       await this.initializeWorkspaces(wm, clusterId, resolvedDevSpacesUrl);
@@ -79,8 +83,15 @@ export class ClusterSessionManager {
 
       this.logger.info(`Cluster ${clusterId} initialized with ${wm.getWorkspaces().length} workspaces`);
       return wm;
-    } catch (err) {
-      this.logger.warn(`Failed to initialize cluster ${clusterId}: ${err}`);
+    } catch (err: any) {
+      const msg = err?.message ?? String(err);
+      this.logger.warn(`Failed to initialize cluster ${clusterId}: ${msg}`);
+      if (isAuthError(err)) {
+        await this.tokenManager.deleteToken(clusterUrl);
+        tp.setClusterSignedOut(clusterId);
+      } else {
+        tp.setClusterError(clusterId, msg);
+      }
       return undefined;
     }
   }
@@ -169,11 +180,15 @@ export class ClusterSessionManager {
     if (username) {
       await wm.initialize(username);
       if (!wm.getNamespace()) {
+        tp.setWorkspaces(clusterId, []);
         void this.triggerNamespaceProvisioning(username, devSpacesUrl, wm, clusterId, tp);
       } else {
         await this.clusterManager.updateClusterNamespace(clusterId, wm.getNamespace()!, username);
         tp.setWorkspaces(clusterId, wm.getWorkspaces());
       }
+    } else {
+      // Token had no username metadata; avoid leaving the cluster stuck on loading...
+      tp.setClusterSignedOut(clusterId);
     }
   }
 
@@ -243,17 +258,28 @@ export class ClusterSessionManager {
       try {
         await wm.refresh();
       } catch (err: any) {
-        const msg = err?.message ?? String(err);
-        if (msg.includes('401') || msg.includes('403') || msg.includes('Unauthorized') || msg.includes('Forbidden')) {
-          this.logger.warn(`Token expired for cluster ${clusterId}, prompting re-auth`);
+        if (isAuthError(err)) {
+          const cluster = this.clusterManager.getClusters().find((c) => c.id === clusterId);
+          const clusterLabel = cluster?.displayName ?? clusterId;
+          this.logger.warn(`Token expired for cluster ${clusterLabel}, marking signed out and prompting re-auth`);
           clearInterval(interval);
           this.refreshIntervals.delete(clusterId);
+          this.cleanupStaleManager(clusterId);
+          if (cluster) {
+            await this.tokenManager.deleteToken(cluster.devSpacesUrl);
+          }
+          this.treeProvider().setClusterSignedOut(clusterId);
+
           const action = await vscode.window.showWarningMessage(
-            'Your Dev Spaces session has expired. Sign in again to continue.',
+            `Your Dev Spaces session for "${clusterLabel}" has expired. Sign in again to continue.`,
             'Sign In'
           );
           if (action === 'Sign In') {
-            vscode.commands.executeCommand('devspaces.signIn');
+            if (cluster) {
+              vscode.commands.executeCommand('devspaces.signInCluster', { cluster });
+            } else {
+              vscode.commands.executeCommand('devspaces.signIn');
+            }
           }
         }
       }
@@ -348,4 +374,18 @@ export class ClusterSessionManager {
     }
     this.refreshIntervals.clear();
   }
+}
+
+function isAuthError(err: any): boolean {
+  const status = err?.statusCode ?? err?.response?.statusCode ?? err?.body?.code;
+  if (status === 401 || status === 403) {
+    return true;
+  }
+  const msg = err?.message ?? String(err ?? '');
+  return (
+    msg.includes('401') ||
+    msg.includes('403') ||
+    msg.includes('Unauthorized') ||
+    msg.includes('Forbidden')
+  );
 }

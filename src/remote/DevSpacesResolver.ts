@@ -277,7 +277,13 @@ export class DevSpacesResolver implements vscode.RemoteAuthorityResolver, vscode
 
     const forward = new k8s.PortForward(this.kubeConfig!);
     const server = net.createServer((socket) => {
-      void forward.portForward(namespace, podName, [remotePort], socket, null, socket);
+      socket.on('error', (err) => {
+        this.logger.debug(`Port-forward local socket error: ${err.message}`);
+      });
+      forward.portForward(namespace, podName, [remotePort], socket, null, socket).catch((err) => {
+        this.logger.debug(`Port-forward stream dropped (${podName}:${remotePort}): ${err}`);
+        socket.destroy();
+      });
     });
 
     const localPort = await new Promise<number>((resolve, reject) => {
@@ -372,6 +378,21 @@ export class DevSpacesResolver implements vscode.RemoteAuthorityResolver, vscode
       }
       case 'Stopping':
         return this.retryTemporarily('Workspace is stopping...');
+      case 'AuthExpired':
+        this.logger.info('Token expired during resolve, triggering re-authentication...');
+        try {
+          await vscode.authentication.getSession('openshift-devspaces', [], { forceNewSession: true });
+        } catch (authErr) {
+          this.logger.warn(`Re-authentication failed: ${authErr}`);
+          return this.handleStoppedPhase(e);
+        }
+        return this.retryTemporarily('Re-authenticated — reconnecting to workspace...');
+      case 'Unknown':
+        if (this.isTransientNetworkError(e)) {
+          this.logger.info('Transient network drop detected during resolve, requesting automatic retry...');
+          return this.retryTemporarily('Network unavailable — reconnecting to workspace...');
+        }
+        return this.handleStoppedPhase(e);
       case 'NotFound':
         await this.showWorkspaceDeletedDialog(connInfo);
         throw vscode.RemoteAuthorityResolverError.NotAvailable(
@@ -440,7 +461,13 @@ export class DevSpacesResolver implements vscode.RemoteAuthorityResolver, vscode
     const onDidDisposeEmitter = new vscode.EventEmitter<void>();
 
     const server = net.createServer((socket) => {
-      void forward.portForward(namespace, podName, [remotePort], socket, null, socket);
+      socket.on('error', (err) => {
+        this.logger.debug(`App tunnel local socket error: ${err.message}`);
+      });
+      forward.portForward(namespace, podName, [remotePort], socket, null, socket).catch((err) => {
+        this.logger.debug(`App tunnel stream dropped (${podName}:${remotePort}): ${err}`);
+        socket.destroy();
+      });
     });
 
     await new Promise<void>((resolve, reject) => {
@@ -460,6 +487,25 @@ export class DevSpacesResolver implements vscode.RemoteAuthorityResolver, vscode
   }
 
   // ─── Utilities ───────────────────────────────────────────────────────────
+
+  private isTransientNetworkError(err: unknown): boolean {
+    const anyErr = err as any;
+    const code = anyErr?.code ?? anyErr?.cause?.code ?? '';
+    if (['ENOTFOUND', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'EHOSTUNREACH', 'ENETUNREACH', 'EAI_AGAIN'].includes(code)) {
+      return true;
+    }
+    const msg = (err instanceof Error ? err.message : String(err ?? '')).toLowerCase();
+    return (
+      msg.includes('socket hang up') ||
+      msg.includes('network') ||
+      msg.includes('timeout') ||
+      msg.includes('timed out') ||
+      msg.includes('econnreset') ||
+      msg.includes('enotfound') ||
+      msg.includes('econnrefused') ||
+      msg.includes('fetch failed')
+    );
+  }
 
   private sleep(ms: number): Promise<void> {
     return new Promise((r) => setTimeout(r, ms));

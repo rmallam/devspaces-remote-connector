@@ -24,6 +24,7 @@ import { loadSystemCAs } from './util/tls';
 import {
   AUTH_PROVIDER_ID,
   AUTH_PROVIDER_LABEL,
+  CTX_AUTHENTICATED,
   CTX_CONNECTED,
   STATE_ACTIVE_CONNECTION,
   DEVSPACES_AUTHORITY,
@@ -62,7 +63,7 @@ export async function activate(
   vscode.commands.executeCommand('setContext', 'devspaces.isKiroIDE', isKiroIDE);
 
   // --- Register the Remote Authority Resolver ---
-  registerResolver(context);
+  const resolverRegistered = registerResolver(context);
 
   // --- Detect if we're in a remote session ---
   const effectiveRemote = vscode.env.remoteName ?? '';
@@ -72,7 +73,11 @@ export async function activate(
   }
 
   // --- Local session: full UI and commands ---
-  await setupLocalSession(context);
+  await setupLocalSession(context, resolverRegistered);
+
+  if (!resolverRegistered) {
+    void showProposedApiWarning();
+  }
 
   logger.info('Dev Spaces Connector activated');
 }
@@ -90,7 +95,7 @@ export async function deactivate(): Promise<void> {
 // Remote Authority Resolver
 // =========================================================================
 
-function registerResolver(context: vscode.ExtensionContext): void {
+function registerResolver(context: vscode.ExtensionContext): boolean {
   try {
     const resolverTokenManager = new TokenManager(context.globalState);
     const resolverKubeFactory = new KubeClientFactory();
@@ -137,8 +142,27 @@ function registerResolver(context: vscode.ExtensionContext): void {
     );
     context.subscriptions.push(resolver);
     logger.info('Remote authority resolver registered (K8s exec transport)');
+    return true;
   } catch (err) {
-    logger.info(`Resolver API not available, will delegate to Remote-SSH: ${err instanceof Error ? err.message : err}`);
+    logger.warn(
+      `Proposed "resolvers" API is not enabled — connecting to remote workspaces will not work until enabled: ${err instanceof Error ? err.message : err}`
+    );
+    return false;
+  }
+}
+
+async function showProposedApiWarning(): Promise<void> {
+  const snippet = '"enable-proposed-api": ["redhat.devspaces-remote-connector"]';
+  const choice = await vscode.window.showWarningMessage(
+    `Dev Spaces Connector requires VS Code's proposed "resolvers" API when installed from a VSIX. Add ${snippet} to argv.json (or launch with --enable-proposed-api redhat.devspaces-remote-connector) and restart VS Code.`,
+    'Configure Runtime Arguments',
+    'Copy Setting'
+  );
+  if (choice === 'Configure Runtime Arguments') {
+    await vscode.commands.executeCommand('workbench.action.configureRuntimeArguments');
+  } else if (choice === 'Copy Setting') {
+    await vscode.env.clipboard.writeText(snippet);
+    vscode.window.showInformationMessage('Copied proposed API setting to clipboard. Paste it into argv.json and restart VS Code.');
   }
 }
 
@@ -201,7 +225,7 @@ async function setupRemoteSession(context: vscode.ExtensionContext, effectiveRem
 // Local Session Setup
 // =========================================================================
 
-async function setupLocalSession(context: vscode.ExtensionContext): Promise<void> {
+async function setupLocalSession(context: vscode.ExtensionContext, resolverRegistered: boolean): Promise<void> {
   // --- Core services ---
   const tokenManager = new TokenManager(context.globalState);
   const oauthFlow = new OAuthFlow();
@@ -293,6 +317,8 @@ async function setupLocalSession(context: vscode.ExtensionContext): Promise<void
     clusterManager,
     authProvider,
     kubeClientFactory,
+    isResolverAvailable: () => resolverRegistered,
+    onProposedApiMissing: () => showProposedApiWarning(),
   });
 
   // --- Disconnect command ---
@@ -342,7 +368,13 @@ async function setupLocalSession(context: vscode.ExtensionContext): Promise<void
   try {
     await authProvider.initializeFromStored();
     const sessions = await authProvider.getSessions();
-    if (sessions.length > 0) {
+    const registeredClusters = clusterManager.getClusters();
+    if (sessions.length > 0 || registeredClusters.length > 0) {
+      // Keep the Workspaces tree visible when clusters exist even if a 24h token expired,
+      // so expired clusters appear as "signed out — click to sign in" instead of disappearing.
+      if (sessions.length === 0 && registeredClusters.length > 0) {
+        await vscode.commands.executeCommand('setContext', CTX_AUTHENTICATED, true);
+      }
       await sessionManager.loadAllClusters();
       const activeConn = context.globalState.get<ActiveConnectionInfo>(STATE_ACTIVE_CONNECTION);
       if (activeConn) {

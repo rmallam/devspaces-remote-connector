@@ -9,7 +9,10 @@ import { getServerConfig } from './ServerConfig';
 import { installServerViaExec } from './ServerSetup';
 import { WorkspaceConnectionInfo } from './DevSpacesResolver';
 
-type WorkspacePhase = 'Running' | 'Starting' | 'Stopping' | 'Stopped' | 'Failed' | 'NotFound' | 'Unknown';
+type WorkspacePhase = 'Running' | 'Starting' | 'Stopping' | 'Stopped' | 'Failed' | 'NotFound' | 'AuthExpired' | 'Unknown';
+
+/** Number of consecutive pod lookup failures before triggering pod recovery. */
+const POD_MISS_THRESHOLD = 3;
 
 export interface StatusMonitorDeps {
   getKubeConfig: (clusterUrl: string) => Promise<k8s.KubeConfig | undefined>;
@@ -33,6 +36,8 @@ export class WorkspaceStatusMonitor implements vscode.Disposable {
   private logger = Logger.getInstance();
   private statusPoller: ReturnType<typeof setInterval> | undefined;
   private isHandlingPodDeath = false;
+  private isHandlingAuthExpiry = false;
+  private consecutivePodMisses = 0;
 
   constructor(
     private deps: StatusMonitorDeps,
@@ -48,7 +53,7 @@ export class WorkspaceStatusMonitor implements vscode.Disposable {
     this.stop();
 
     this.statusPoller = setInterval(async () => {
-      if (this.isHandlingPodDeath) { return; }
+      if (this.isHandlingPodDeath || this.isHandlingAuthExpiry) { return; }
 
       try {
         const phase = await this.queryWorkspacePhase(connInfo);
@@ -59,23 +64,50 @@ export class WorkspaceStatusMonitor implements vscode.Disposable {
           return;
         }
 
+        if (phase === 'AuthExpired') {
+          await this.handleAuthExpired(connInfo);
+          return;
+        }
+
         if (phase === 'Stopped' || phase === 'Failed') {
           this.stop();
           await this.showWorkspaceStoppedDialog(connInfo);
           return;
         }
 
+        // Transient network / API error or workspace still transitioning:
+        // do NOT assume the pod died or show "Your workspace is not running."
+        if (phase !== 'Running') {
+          this.consecutivePodMisses = 0;
+          return;
+        }
+
         // Check if the pod is still alive
         try {
           const { podName } = await this.deps.findWorkspacePod(this.kubeConfig, connInfo.namespace, connInfo.devworkspaceId);
+          this.consecutivePodMisses = 0;
           if (this.lastResolvedPodName && podName !== this.lastResolvedPodName) {
             this.isHandlingPodDeath = true;
             this.logger.info(`Pod changed: ${this.lastResolvedPodName} → ${podName}. Pre-installing server...`);
             await this.handlePodRecovery(connInfo);
           }
-        } catch {
+        } catch (podErr: any) {
+          if (isAuthError(podErr)) {
+            await this.handleAuthExpired(connInfo);
+            return;
+          }
+          if (isTransientNetworkError(podErr)) {
+            this.logger.debug(`Transient network error checking pod health, will retry: ${podErr}`);
+            return;
+          }
+          this.consecutivePodMisses++;
+          if (this.consecutivePodMisses < POD_MISS_THRESHOLD) {
+            this.logger.debug(`Pod lookup miss ${this.consecutivePodMisses}/${POD_MISS_THRESHOLD}: ${podErr}`);
+            return;
+          }
+          this.consecutivePodMisses = 0;
           this.isHandlingPodDeath = true;
-          this.logger.info('Pod not found, waiting for new pod before reloading...');
+          this.logger.info('Pod not found across consecutive checks, waiting for new pod before reloading...');
           await this.handlePodRecovery(connInfo);
         }
       } catch (err) {
@@ -105,14 +137,33 @@ export class WorkspaceStatusMonitor implements vscode.Disposable {
       this.logger.info('Waiting for DevWorkspace phase to reach Running...');
       const phaseReached = await this.waitForPhase(connInfo, 'Running', 300_000);
       if (!phaseReached) {
-        this.logger.warn('DevWorkspace did not reach Running phase');
-        this.stop();
-        await this.showWorkspaceStoppedDialog(connInfo);
+        const currentPhase = await this.queryWorkspacePhase(connInfo);
+        if (currentPhase === 'AuthExpired') {
+          this.isHandlingPodDeath = false;
+          await this.handleAuthExpired(connInfo);
+          return;
+        }
+        if (currentPhase === 'Stopped' || currentPhase === 'Failed') {
+          this.logger.warn(`DevWorkspace entered ${currentPhase} phase during recovery`);
+          this.stop();
+          await this.showWorkspaceStoppedDialog(connInfo);
+          return;
+        }
+        // Network or transient error — resume normal polling instead of showing a false "not running" dialog
+        this.logger.warn(`DevWorkspace recovery timed out in phase ${currentPhase}; resuming health monitor`);
+        this.isHandlingPodDeath = false;
         return;
       }
 
       this.logger.info('Waiting for new pod to be ready...');
       const { podName, containerName } = await this.waitForNewPod(connInfo, 120_000);
+
+      // If the original pod is still healthy (e.g. after a transient network drop), no reload needed
+      if (this.lastResolvedPodName && podName === this.lastResolvedPodName) {
+        this.logger.info(`Original pod ${podName} is healthy; resuming monitoring without reload`);
+        this.isHandlingPodDeath = false;
+        return;
+      }
 
       this.logger.info(`Pre-installing server on ${podName}/${containerName}...`);
       const serverConfig = await getServerConfig();
@@ -123,10 +174,36 @@ export class WorkspaceStatusMonitor implements vscode.Disposable {
 
       this.logger.info('Server pre-installed, reloading window...');
       this.stop();
-      await vscode.commands.executeCommand('workbench.action.reloadWindow');
+      void Promise.resolve(vscode.commands.executeCommand('workbench.action.reloadWindow')).catch(() => {
+        /* expected when window reload cancels pending extension-host IPC */
+      });
     } catch (err) {
       this.logger.error(`Pod recovery failed: ${err}`);
       this.isHandlingPodDeath = false;
+    }
+  }
+
+  private async handleAuthExpired(connInfo: WorkspaceConnectionInfo): Promise<void> {
+    if (this.isHandlingAuthExpiry) { return; }
+    this.isHandlingAuthExpiry = true;
+    this.logger.warn('OpenShift token expired during remote session, prompting re-authentication...');
+    try {
+      const choice = await vscode.window.showWarningMessage(
+        'Your Dev Spaces sign-in token has expired. Sign in again to keep your workspace connected.',
+        'Sign In'
+      );
+      if (choice === 'Sign In') {
+        await vscode.authentication.getSession('openshift-devspaces', [], { forceNewSession: true });
+        const freshKc = await this.deps.getKubeConfig(connInfo.clusterUrl);
+        if (freshKc) {
+          this.kubeConfig = freshKc;
+          this.logger.info('Refreshed kubeConfig after re-authentication');
+        }
+      }
+    } catch (err) {
+      this.logger.warn(`Re-authentication failed or cancelled: ${err}`);
+    } finally {
+      this.isHandlingAuthExpiry = false;
     }
   }
 
@@ -155,7 +232,11 @@ export class WorkspaceStatusMonitor implements vscode.Disposable {
         this.logger.warn(`Workspace ${connInfo.workspaceName} not found (404) — deleted?`);
         return 'NotFound';
       }
-      this.logger.error(`queryWorkspacePhase failed: ${err}`);
+      if (isAuthError(err)) {
+        this.logger.warn(`queryWorkspacePhase unauthorized (token expired): ${err}`);
+        return 'AuthExpired';
+      }
+      this.logger.debug(`queryWorkspacePhase transient error: ${err}`);
       return 'Unknown';
     }
   }
@@ -170,7 +251,7 @@ export class WorkspaceStatusMonitor implements vscode.Disposable {
       await this.sleep(3000);
       const current = await this.queryWorkspacePhase(connInfo);
       if (current === targetPhase) { return true; }
-      if (current === 'Failed' || current === 'Stopped') { return false; }
+      if (current === 'Failed' || current === 'Stopped' || current === 'AuthExpired') { return false; }
     }
     return false;
   }
@@ -207,9 +288,14 @@ export class WorkspaceStatusMonitor implements vscode.Disposable {
           const result = await this.deps.findWorkspacePod(kc, connInfo.namespace, connInfo.devworkspaceId);
 
           if (result.podName === this.lastResolvedPodName) {
-            this.logger.debug(`Still on old pod ${result.podName}, waiting for new one...`);
-            await this.sleep(3000);
-            continue;
+            try {
+              await this.verifyPodExec(connInfo.namespace, result.podName, result.containerName);
+              return result;
+            } catch {
+              this.logger.debug(`Still on terminating old pod ${result.podName}, waiting for new one...`);
+              await this.sleep(3000);
+              continue;
+            }
           }
 
           await this.verifyPodExec(connInfo.namespace, result.podName, result.containerName);
@@ -261,6 +347,7 @@ export class WorkspaceStatusMonitor implements vscode.Disposable {
   }
 
   private async restartAndReload(connInfo: WorkspaceConnectionInfo): Promise<void> {
+    let restartSucceeded = false;
     try {
       await vscode.window.withProgress(
         { title: `Restarting ${connInfo.workspaceName}`, location: vscode.ProgressLocation.Notification, cancellable: false },
@@ -268,17 +355,26 @@ export class WorkspaceStatusMonitor implements vscode.Disposable {
           progress.report({ message: 'Starting workspace...' });
           const status = await this.deps.checkAndStartWorkspace(connInfo.clusterUrl, connInfo.namespace, connInfo.workspaceName);
           if (status === 'failed') { throw new Error('Workspace failed to start'); }
+          if (status === 'auth_failed') { throw new Error('Authentication expired — please sign in again'); }
+          if (status === 'not_found') { throw new Error('Workspace no longer exists'); }
 
           progress.report({ message: 'Waiting for pod...' });
           await this.waitForPodReady(connInfo, 60_000);
           progress.report({ message: 'Reloading...' });
         }
       );
-      await vscode.commands.executeCommand('workbench.action.reloadWindow');
+      restartSucceeded = true;
     } catch (err) {
       this.logger.error(`Restart failed: ${err}`);
       vscode.window.showErrorMessage(`Failed to restart: ${err instanceof Error ? err.message : String(err)}`);
       await vscode.commands.executeCommand('workbench.action.remote.close');
+    }
+
+    if (restartSucceeded) {
+      // Trigger window reload outside try/catch so extension-host teardown never logs "Restart failed"
+      void Promise.resolve(vscode.commands.executeCommand('workbench.action.reloadWindow')).catch(() => {
+        /* expected when window reload cancels pending extension-host IPC */
+      });
     }
   }
 
@@ -305,4 +401,35 @@ function isNotFoundError(err: any): boolean {
   const msg = err?.message ?? '';
   if (msg.includes('HTTP-Code: 404') || msg.includes('"code":404')) { return true; }
   return false;
+}
+
+function isAuthError(err: any): boolean {
+  const status = err?.statusCode ?? err?.response?.statusCode ?? err?.body?.code;
+  if (status === 401 || status === 403) { return true; }
+  const msg = err?.message ?? String(err ?? '');
+  return (
+    msg.includes('HTTP-Code: 401') ||
+    msg.includes('HTTP-Code: 403') ||
+    msg.includes('"code":401') ||
+    msg.includes('"code":403') ||
+    msg.includes('Unauthorized')
+  );
+}
+
+function isTransientNetworkError(err: any): boolean {
+  const code = err?.code ?? err?.cause?.code ?? '';
+  if (['ENOTFOUND', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'EHOSTUNREACH', 'ENETUNREACH', 'EAI_AGAIN'].includes(code)) {
+    return true;
+  }
+  const msg = (err?.message ?? String(err ?? '')).toLowerCase();
+  return (
+    msg.includes('socket hang up') ||
+    msg.includes('network') ||
+    msg.includes('timeout') ||
+    msg.includes('timed out') ||
+    msg.includes('econnreset') ||
+    msg.includes('enotfound') ||
+    msg.includes('econnrefused') ||
+    msg.includes('fetch failed')
+  );
 }

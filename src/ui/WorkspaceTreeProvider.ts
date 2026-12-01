@@ -22,6 +22,8 @@ export class WorkspaceTreeProvider
   private workspacesByCluster = new Map<string, WorkspaceModel[]>();
   /** Clusters that are signed out */
   private signedOutClusters = new Set<string>();
+  /** Clusters that failed to initialize (prevents infinite loading spinner) */
+  private errorClusters = new Map<string, string>();
 
   /**
    * Set the clusters to display.
@@ -37,6 +39,7 @@ export class WorkspaceTreeProvider
   setWorkspaces(clusterId: string, workspaces: WorkspaceModel[]): void {
     this.workspacesByCluster.set(clusterId, workspaces);
     this.signedOutClusters.delete(clusterId);
+    this.errorClusters.delete(clusterId);
     this.onDidChangeTreeDataEmitter.fire();
   }
 
@@ -45,6 +48,27 @@ export class WorkspaceTreeProvider
    */
   setClusterSignedOut(clusterId: string): void {
     this.signedOutClusters.add(clusterId);
+    this.errorClusters.delete(clusterId);
+    this.workspacesByCluster.delete(clusterId);
+    this.onDidChangeTreeDataEmitter.fire();
+  }
+
+  /**
+   * Mark a cluster as temporarily unavailable with an error message.
+   */
+  setClusterError(clusterId: string, message: string): void {
+    this.errorClusters.set(clusterId, message);
+    this.signedOutClusters.delete(clusterId);
+    this.workspacesByCluster.delete(clusterId);
+    this.onDidChangeTreeDataEmitter.fire();
+  }
+
+  /**
+   * Mark a cluster as loading (clears previous signed-out or error state).
+   */
+  setClusterLoading(clusterId: string): void {
+    this.signedOutClusters.delete(clusterId);
+    this.errorClusters.delete(clusterId);
     this.workspacesByCluster.delete(clusterId);
     this.onDidChangeTreeDataEmitter.fire();
   }
@@ -66,6 +90,10 @@ export class WorkspaceTreeProvider
       return this.clusters.map((cluster) => {
         if (this.signedOutClusters.has(cluster.id)) {
           return new ClusterTreeItem(cluster, 0, false, true);
+        }
+        const errorMsg = this.errorClusters.get(cluster.id);
+        if (errorMsg) {
+          return new ClusterTreeItem(cluster, 0, false, false, errorMsg);
         }
         const workspaces = this.workspacesByCluster.get(cluster.id);
         const isLoading = workspaces === undefined; // not yet loaded

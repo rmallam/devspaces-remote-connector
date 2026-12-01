@@ -79,4 +79,46 @@ describe('ClusterManager.addCluster', () => {
     await manager.removeCluster(entry.id);
     expect(settingsClusters).toEqual([]);
   });
+
+  it('does not create a duplicate entry when a shared-ingress dashboard URL is added after API URL discovery', async () => {
+    const manager = new ClusterManager(new MemoryState() as unknown as vscode.Memento);
+    const first = await manager.addCluster('https://api.cluster.example.com:6443');
+    await manager.updateCluster(first.id, {
+      apiUrl: 'https://api.cluster.example.com:6443',
+      devSpacesUrl: 'https://devspaces.apps.shared.example.com',
+      appsDomain: 'apps.cluster.example.com',
+    });
+
+    const again = await manager.addCluster('https://devspaces.apps.shared.example.com');
+    expect(again.id).toBe(first.id);
+    expect(manager.getClusters()).toHaveLength(1);
+  });
+
+  it('deduplicates pre-existing duplicate cluster entries in ensureDefaults()', async () => {
+    const state = new MemoryState();
+    await state.update('devspaces.clusters', [
+      {
+        id: 'cluster-a',
+        apiUrl: 'https://api.cluster-a.example.com:6443',
+        devSpacesUrl: 'https://devspaces-dc1.example.com',
+        appsDomain: 'apps.cluster-a.example.com',
+        displayName: 'devspaces-dc1.example.com',
+      },
+      {
+        id: 'devspaces-dc1.example.com',
+        apiUrl: '',
+        devSpacesUrl: 'https://devspaces-dc1.example.com',
+        appsDomain: '',
+        displayName: 'devspaces-dc1.example.com',
+      },
+    ]);
+
+    const manager = new ClusterManager(state as unknown as vscode.Memento);
+    await manager.ensureDefaults();
+
+    const clusters = manager.getClusters();
+    expect(clusters).toHaveLength(1);
+    expect(clusters[0].apiUrl).toBe('https://api.cluster-a.example.com:6443');
+    expect(clusters[0].devSpacesUrl).toBe('https://devspaces-dc1.example.com');
+  });
 });
